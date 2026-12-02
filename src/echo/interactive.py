@@ -76,6 +76,11 @@ class InteractiveController:
             try:
                 if msvcrt.kbhit():
                     ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        # Consume scan code of extended keys (arrows, F-keys) so they don't trigger hotkeys
+                        if msvcrt.kbhit():
+                            msvcrt.getwch()
+                        continue
                     self._dispatch_key(ch)
                 else:
                     time.sleep(0.05)

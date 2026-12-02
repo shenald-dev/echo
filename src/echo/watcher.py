@@ -130,7 +130,12 @@ class CommandRunnerHandler(FileSystemEventHandler):
         default_ignores = list(DEFAULT_IGNORES)
         if ignore_patterns:
             default_ignores.extend(ignore_patterns)
-        self.ignore_patterns = [p.replace("\\", "/").rstrip("/").removeprefix("./") for p in default_ignores]
+        self.ignore_patterns = [
+            cleaned
+            for p in default_ignores
+            if isinstance(p, str)
+            and (cleaned := p.strip().replace("\\", "/").rstrip("/").removeprefix("./"))
+        ]
 
         # Pre-compute exact vs wildcard patterns for faster matching
         exact_ignores = []
@@ -267,17 +272,23 @@ class CommandRunnerHandler(FileSystemEventHandler):
             base_name = os.path.basename(event_path)
 
             for rule in self.rules:
+                if not isinstance(rule, dict):
+                    continue
                 patterns = rule.get("patterns", [])
+                if isinstance(patterns, str):
+                    patterns = [patterns]
                 cmd = rule.get("cmd")
                 if not cmd:
                     continue
 
+                matched = False
                 for pattern in patterns:
                     pat = pattern.replace("\\", "/")
                     if fnmatch.fnmatch(norm_event, pat) or fnmatch.fnmatch(rel_event, pat) or fnmatch.fnmatch(base_name, pat):
                         target_template = cmd
+                        matched = True
                         break
-                if target_template != self.command:
+                if matched:
                     break
 
         if not target_template:
@@ -641,8 +652,31 @@ def main(argv=None):
             sys.exit(1)
         raise
 
-    # Interactive hotkeys
+    stop_event = threading.Event()
     controller: InteractiveController | None = None
+
+    def _shutdown_gracefully() -> None:
+        if controller:
+            controller.stop()
+        try:
+            observer.stop()
+        except Exception:
+            pass
+        try:
+            console.print("\n[magenta]Echo shutting down. Peace ✨[/magenta]")
+        except Exception:
+            pass
+        try:
+            event_handler.shutdown()
+        except Exception:
+            pass
+
+    def _windows_quit() -> None:
+        # Signal main thread to exit rather than calling sys.exit() from the listener thread
+        _shutdown_gracefully()
+        stop_event.set()
+
+    # Interactive hotkeys
     if not args.no_interactive:
         controller = InteractiveController(
             on_rerun=lambda: event_handler.force_run("manual-rerun"),
@@ -653,60 +687,18 @@ def main(argv=None):
         )
         controller.start()
 
-    def _windows_quit():
-        # Clean exit on Windows
-        try:
-            observer.stop()
-        except Exception:
-            pass
-        try:
-            console.print("\n[magenta]Echo shutting down. Peace ✨[/magenta]")
-        except Exception:
-            pass
-        try:
-            event_handler.shutdown()
-        except Exception:
-            pass
-        sys.exit(0)
-
     def handle_sigterm(_signum, _frame):
-        if controller:
-            controller.stop()
-        try:
-            observer.stop()
-        except Exception:
-            pass
-        try:
-            console.print("\n[magenta]Echo shutting down. Peace ✨[/magenta]")
-        except Exception:
-            pass
-        try:
-            event_handler.shutdown()
-        except Exception:
-            pass
+        _shutdown_gracefully()
         sys.exit(0)
 
     if platform.system() != "Windows":
         signal.signal(signal.SIGTERM, handle_sigterm)
 
     try:
-        while True:
-            time.sleep(1)
+        while not stop_event.is_set():
+            time.sleep(0.25)
     except KeyboardInterrupt:
-        if controller:
-            controller.stop()
-        try:
-            observer.stop()
-        except Exception:
-            pass
-        try:
-            console.print("\n[magenta]Echo shutting down. Peace ✨[/magenta]")
-        except Exception:
-            pass
-        try:
-            event_handler.shutdown()
-        except Exception:
-            pass
+        _shutdown_gracefully()
 
     try:
         observer.join()

@@ -23,6 +23,10 @@
 - Expanded automated test suite to 50 comprehensive tests with 100% pass rate.
 
 ## [Unreleased]
+- Fixed Windows interactive `q` hotkey quit so it signals the main loop to shut down cleanly instead of calling `sys.exit()` inside the background listener thread.
+- Ignored Windows `msvcrt` extended scan-code prefixes (`\x00`/`\xe0`) so arrow and function keys do not trigger hotkeys like `h` or `p`.
+- Filtered empty normalized ignore patterns in `CommandRunnerHandler` and stopped rule matching on the first matching rule even when its command matches the fallback command.
+- Hardened `parse_debounce` against boolean and non-finite (`NaN`/`Inf`) inputs, validated `rules`/`path` types in `load_config`, and added `tomli` dependency marker for Python 3.10 in `pyproject.toml`.
 - Fixed child process tree termination on Windows to prevent orphaned background processes on reload and shutdown.
 * **[Fixed]:** Fixed a string formatting interpolation vulnerability where recursively expanding placeholders could cause unexpected nested expansions.
 * **[Fixed]:** Reverted commit 024d6db to prevent double-quoting regressions in path interpolation.

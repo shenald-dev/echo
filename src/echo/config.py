@@ -1,6 +1,7 @@
 """Configuration loader and schema validator for Echo."""
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +27,11 @@ def parse_debounce(value: Any) -> float:
       - "1.5s" -> 1.5s
       - "500" -> 0.5s
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return DEFAULT_DEBOUNCE_SEC
 
     if isinstance(value, (int, float)):
-        if value < 0:
+        if not math.isfinite(value) or value < 0:
             return DEFAULT_DEBOUNCE_SEC
         if value >= 10:
             return float(value) / 1000.0
@@ -41,17 +42,23 @@ def parse_debounce(value: Any) -> float:
         if v.endswith("ms"):
             try:
                 ms = float(v[:-2].strip())
+                if not math.isfinite(ms):
+                    return DEFAULT_DEBOUNCE_SEC
                 return max(0.0, ms / 1000.0)
             except ValueError:
                 return DEFAULT_DEBOUNCE_SEC
         if v.endswith("s"):
             try:
                 sec = float(v[:-1].strip())
+                if not math.isfinite(sec):
+                    return DEFAULT_DEBOUNCE_SEC
                 return max(0.0, sec)
             except ValueError:
                 return DEFAULT_DEBOUNCE_SEC
         try:
             num = float(v)
+            if not math.isfinite(num):
+                return DEFAULT_DEBOUNCE_SEC
             if num >= 10:
                 return num / 1000.0
             return max(0.0, num)
@@ -149,5 +156,10 @@ def load_config(explicit_path: str | None = None, search_dir: str = ".") -> dict
         normalized["ignore"] = [p.strip() for p in normalized["ignore"].split(",") if p.strip()]
     elif not isinstance(normalized["ignore"], list):
         normalized["ignore"] = []
+
+    if not isinstance(normalized["rules"], list):
+        normalized["rules"] = []
+    if not isinstance(normalized["path"], str) or not normalized["path"]:
+        normalized["path"] = "."
 
     return normalized

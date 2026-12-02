@@ -336,3 +336,106 @@ def test_interpolate_command_edge_cases():
     cmd = "echo {file"
     result = interpolate_command(cmd, "test.txt")
     assert result == "echo {file"
+
+
+def test_parse_debounce_bool_and_non_finite():
+    assert parse_debounce(True) == 0.25
+    assert parse_debounce(False) == 0.25
+    assert parse_debounce(float("nan")) == 0.25
+    assert parse_debounce(float("inf")) == 0.25
+    assert parse_debounce("nanms") == 0.25
+    assert parse_debounce("infs") == 0.25
+    assert parse_debounce("nan") == 0.25
+
+
+def test_load_config_sanitizes_invalid_types(tmp_path: Path):
+    cfg_file = tmp_path / ".echorc.json"
+    cfg_file.write_text(json.dumps({"cmd": "pytest", "rules": "bad", "path": None}), encoding="utf-8")
+
+    loaded = load_config(search_dir=str(tmp_path))
+    assert loaded["rules"] == []
+    assert loaded["path"] == "."
+
+
+def test_empty_ignore_patterns_are_filtered():
+    handler = CommandRunnerHandler("echo 1", ignore_patterns=["", "  ", "./", "/"])
+    assert "" not in handler.simple_exact_ignores
+    assert handler._is_ignored("/abs/path/file.py") is False
+    assert handler._is_ignored("a//b.py") is False
+
+
+def test_rule_dispatch_stops_on_first_matching_rule():
+    rules = [
+        {"patterns": ["*.py"], "cmd": "default-cmd"},
+        {"patterns": ["*.py"], "cmd": "other-cmd"},
+    ]
+    handler = CommandRunnerHandler(command="default-cmd", rules=rules)
+    assert handler._resolve_command("app.py") == "default-cmd"
+
+
+def test_windows_quit_exits_main_loop():
+    import threading
+
+    captured_on_quit = []
+
+    class FakeController:
+        def __init__(self, *, on_quit, **_kwargs):
+            captured_on_quit.append(on_quit)
+
+        def start(self):
+            threading.Timer(0.05, captured_on_quit[0]).start()
+            return True
+
+        def stop(self):
+            pass
+
+    with patch("echo.watcher.Observer") as mock_obs_cls, \
+            patch("echo.watcher.CommandRunnerHandler") as mock_h_cls, \
+            patch("echo.watcher.InteractiveController", FakeController), \
+            patch("echo.watcher.console.print"), \
+            patch("platform.system", return_value="Windows"):
+
+        mock_obs = MagicMock()
+        mock_obs_cls.return_value = mock_obs
+        mock_h = MagicMock()
+        mock_h_cls.return_value = mock_h
+
+        main(["--cmd", "pytest"])
+
+        mock_obs.stop.assert_called_once()
+        mock_obs.join.assert_called_once()
+        mock_h.shutdown.assert_called_once()
+
+
+def test_interactive_windows_ignores_extended_scan_codes():
+    import sys
+    import types
+
+    help_mock = MagicMock()
+    quit_mock = MagicMock()
+    ctrl = InteractiveController(
+        on_rerun=MagicMock(),
+        on_clear=MagicMock(),
+        on_toggle_pause=MagicMock(),
+        on_help=help_mock,
+        on_quit=quit_mock,
+    )
+
+    # Simulate Up arrow ('\xe0', 'H') followed by 'q'
+    keys = iter(["\xe0", "H", "q"])
+    fake_msvcrt = types.SimpleNamespace(
+        kbhit=lambda: True,
+        getwch=lambda: next(keys),
+    )
+
+    def stop_on_quit():
+        quit_mock()
+        ctrl.stop()
+
+    ctrl.on_quit = stop_on_quit
+
+    with patch.dict(sys.modules, {"msvcrt": fake_msvcrt}):
+        ctrl._listen_windows()
+
+    help_mock.assert_not_called()
+    quit_mock.assert_called_once()
