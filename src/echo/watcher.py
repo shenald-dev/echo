@@ -199,6 +199,7 @@ class CommandRunnerHandler(FileSystemEventHandler):
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         check=False,
+                        timeout=5,
                     )
                 except Exception:
                     pass
@@ -220,6 +221,7 @@ class CommandRunnerHandler(FileSystemEventHandler):
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             check=False,
+                            timeout=5,
                         )
                     except Exception:
                         pass
@@ -277,12 +279,16 @@ class CommandRunnerHandler(FileSystemEventHandler):
                 patterns = rule.get("patterns", [])
                 if isinstance(patterns, str):
                     patterns = [patterns]
+                elif not isinstance(patterns, list):
+                    continue
                 cmd = rule.get("cmd")
-                if not cmd:
+                if not isinstance(cmd, str) or not cmd:
                     continue
 
                 matched = False
                 for pattern in patterns:
+                    if not isinstance(pattern, str) or not pattern:
+                        continue
                     pat = pattern.replace("\\", "/")
                     if fnmatch.fnmatch(norm_event, pat) or fnmatch.fnmatch(rel_event, pat) or fnmatch.fnmatch(base_name, pat):
                         target_template = cmd
@@ -356,13 +362,15 @@ class CommandRunnerHandler(FileSystemEventHandler):
             self.clear_terminal()
 
         try:
-            self.run_count += 1
-            console.print(
-                f"\n[cyan]📡 Change detected in {escape(str(event_path))}. Executing: [yellow]{escape(str(resolved_cmd))}[/][/cyan]"
-            )
             with self.process_lock:
                 if self.is_shutting_down:
                     return
+
+                self.run_count += 1
+                run_id = self.run_count
+                console.print(
+                    f"\n[cyan]📡 Change detected in {escape(str(event_path))}. Executing: [yellow]{escape(str(resolved_cmd))}[/][/cyan]"
+                )
 
                 if self.current_process and self.current_process.poll() is None:
                     console.print("[yellow]⚠ Terminating previous command...[/yellow]")
@@ -402,11 +410,11 @@ class CommandRunnerHandler(FileSystemEventHandler):
                 else:
                     if process.returncode == 0:
                         console.print(
-                            f"[green]✔ Command executed successfully.[/green] [dim]({elapsed_str}, run #{self.run_count})[/dim]"
+                            f"[green]✔ Command executed successfully.[/green] [dim]({elapsed_str}, run #{run_id})[/dim]"
                         )
                     else:
                         console.print(
-                            f"[red]✖ Command failed with exit code {process.returncode}.[/red] [dim]({elapsed_str}, run #{self.run_count})[/dim]"
+                            f"[red]✖ Command failed with exit code {process.returncode}.[/red] [dim]({elapsed_str}, run #{run_id})[/dim]"
                         )
         except Exception as e:
             try:
@@ -524,7 +532,12 @@ def parse_cli_rule(rule_str: str) -> dict[str, Any]:
         )
     pats_str, cmd = rule_str.split(":", 1)
     patterns = [p.strip() for p in pats_str.split(",") if p.strip()]
-    return {"patterns": patterns, "cmd": cmd.strip()}
+    cmd_clean = cmd.strip()
+    if not patterns or not cmd_clean:
+        raise argparse.ArgumentTypeError(
+            f"Invalid rule format '{rule_str}'. Both pattern(s) and command must be non-empty."
+        )
+    return {"patterns": patterns, "cmd": cmd_clean}
 
 
 def print_hotkey_help() -> None:
@@ -627,17 +640,17 @@ def main(argv=None):
     observer.schedule(event_handler, watch_path, recursive=recursive)
 
     # Print startup banner
-    cfg_note = f" (via {cfg['_loaded_from']})" if cfg.get("_loaded_from") else ""
+    cfg_note = f" (via {escape(str(cfg['_loaded_from']))})" if cfg.get("_loaded_from") else ""
     cmd_summary = f"[yellow]{escape(command)}[/]" if command else f"[yellow]{len(rules)} rule(s)[/]"
     console.print(
         f"[bold green]✨ Echo v{__version__} is watching [cyan]{escape(str(watch_path))}[/]{cfg_note} and running {cmd_summary}[/bold green]"
     )
-    if not args.no_interactive and sys.stdin.isatty():
+    try:
+        stdin_is_tty = bool(sys.stdin and sys.stdin.isatty())
+    except Exception:
+        stdin_is_tty = False
+    if not args.no_interactive and stdin_is_tty:
         console.print("[dim]Interactive mode enabled. Press [bold]h[/bold] for shortcuts, [bold]q[/bold] to quit.[/dim]")
-
-    # Execute initial run if requested
-    if args.initial:
-        event_handler.force_run("startup-initial")
 
     try:
         observer.start()
@@ -651,6 +664,10 @@ def main(argv=None):
             )
             sys.exit(1)
         raise
+
+    # Execute initial run after observer starts cleanly
+    if args.initial:
+        event_handler.force_run("startup-initial")
 
     stop_event = threading.Event()
     controller: InteractiveController | None = None
@@ -671,9 +688,10 @@ def main(argv=None):
         except Exception:
             pass
 
-    def _windows_quit() -> None:
-        # Signal main thread to exit rather than calling sys.exit() from the listener thread
-        _shutdown_gracefully()
+    def _request_quit() -> None:
+        # Signal listener and main loop to exit cleanly so terminal state and observer are restored
+        if controller:
+            controller.stop()
         stop_event.set()
 
     # Interactive hotkeys
@@ -683,13 +701,12 @@ def main(argv=None):
             on_clear=event_handler.clear_terminal,
             on_toggle_pause=event_handler.toggle_pause,
             on_help=print_hotkey_help,
-            on_quit=lambda: os.kill(os.getpid(), signal.SIGTERM) if platform.system() != "Windows" else _windows_quit(),
+            on_quit=_request_quit,
         )
         controller.start()
 
     def handle_sigterm(_signum, _frame):
-        _shutdown_gracefully()
-        sys.exit(0)
+        stop_event.set()
 
     if platform.system() != "Windows":
         signal.signal(signal.SIGTERM, handle_sigterm)
@@ -698,6 +715,8 @@ def main(argv=None):
         while not stop_event.is_set():
             time.sleep(0.25)
     except KeyboardInterrupt:
+        pass
+    finally:
         _shutdown_gracefully()
 
     try:

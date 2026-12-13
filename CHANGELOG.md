@@ -23,6 +23,10 @@
 - Expanded automated test suite to 50 comprehensive tests with 100% pass rate.
 
 ## [Unreleased]
+- Fixed POSIX interactive shutdown and `SIGTERM` handling to use signal-safe loop termination and join the listener thread so `termios` terminal settings are always restored cleanly on exit.
+- Fixed POSIX interactive listener to break cleanly on stdin EOF (preventing 100% CPU busy-spin) and consume ANSI escape sequences (`\x1b[` / `\x1bO`) so arrow and function keys do not trigger hotkeys.
+- Fixed Rich markup escaping for config file paths in the startup banner, guarded `sys.stdin.isatty()` against closed/missing stdin, and deferred `--initial` execution until `observer.start()` succeeds.
+- Hardened config and rule validation (`cmd`/rule pattern types, non-empty `--rule` patterns/command, negative string debounce values, accurate `_loaded_from` for `pyproject.toml`), synchronized `run_count` tracking under `process_lock`, and added a timeout to Windows `taskkill` invocations.
 - Fixed Windows interactive `q` hotkey quit so it signals the main loop to shut down cleanly instead of calling `sys.exit()` inside the background listener thread.
 - Ignored Windows `msvcrt` extended scan-code prefixes (`\x00`/`\xe0`) so arrow and function keys do not trigger hotkeys like `h` or `p`.
 - Filtered empty normalized ignore patterns in `CommandRunnerHandler` and stopped rule matching on the first matching rule even when its command matches the fallback command.

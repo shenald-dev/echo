@@ -439,3 +439,201 @@ def test_interactive_windows_ignores_extended_scan_codes():
 
     help_mock.assert_not_called()
     quit_mock.assert_called_once()
+
+
+def test_interactive_posix_ignores_ansi_escape_sequences_and_handles_eof():
+    import sys
+    import types
+
+    rerun_mock = MagicMock()
+    clear_mock = MagicMock()
+    pause_mock = MagicMock()
+    help_mock = MagicMock()
+    quit_mock = MagicMock()
+    ctrl = InteractiveController(
+        on_rerun=rerun_mock,
+        on_clear=clear_mock,
+        on_toggle_pause=pause_mock,
+        on_help=help_mock,
+        on_quit=quit_mock,
+    )
+
+    # Stream: Right arrow, F1, F2, F3, Home, Ctrl+Right, valid 'r', then EOF ('')
+    stream_chars = list("\x1b[C\x1bOP\x1bOQ\x1bOR\x1bOH\x1b[1;5Cr") + [""]
+    idx = 0
+
+    class FakeStdin:
+        def fileno(self):
+            return 0
+
+        def read(self, n=1):
+            nonlocal idx
+            if idx < len(stream_chars):
+                ch = stream_chars[idx]
+                idx += 1
+                return ch
+            return ""
+
+    fake_stdin = FakeStdin()
+    tcsetattr_mock = MagicMock()
+    fake_select = types.SimpleNamespace(select=lambda r, w, x, t: (r, [], []))
+    fake_termios = types.SimpleNamespace(
+        TCSADRAIN=1,
+        tcgetattr=lambda _fd: ["saved"],
+        tcsetattr=tcsetattr_mock,
+    )
+    fake_tty = types.SimpleNamespace(setcbreak=MagicMock())
+
+    with patch.dict(
+        sys.modules,
+        {"select": fake_select, "termios": fake_termios, "tty": fake_tty},
+    ), patch.object(sys, "stdin", fake_stdin):
+        ctrl._listen_posix()
+
+    clear_mock.assert_not_called()
+    pause_mock.assert_not_called()
+    help_mock.assert_not_called()
+    quit_mock.assert_not_called()
+    rerun_mock.assert_called_once()
+    tcsetattr_mock.assert_called_once_with(0, 1, ["saved"])
+
+
+def test_interactive_stop_joins_listener_thread():
+    import threading
+
+    finished = threading.Event()
+    ctrl = InteractiveController(
+        on_rerun=MagicMock(),
+        on_clear=MagicMock(),
+        on_toggle_pause=MagicMock(),
+        on_help=MagicMock(),
+        on_quit=MagicMock(),
+    )
+
+    def fake_loop():
+        ctrl.shutdown_event.wait(timeout=1.0)
+        finished.set()
+
+    ctrl.listener_thread = threading.Thread(target=fake_loop, daemon=True)
+    ctrl.listener_thread.start()
+    ctrl.stop()
+
+    assert finished.is_set()
+    assert not ctrl.listener_thread.is_alive()
+
+
+def test_posix_sigterm_exits_main_loop_cleanly():
+    import signal
+    import threading
+
+    registered_handlers = {}
+
+    def fake_signal(sig, handler):
+        registered_handlers[sig] = handler
+
+    with patch("echo.watcher.Observer") as mock_obs_cls, \
+            patch("echo.watcher.CommandRunnerHandler") as mock_h_cls, \
+            patch("echo.watcher.console.print"), \
+            patch("platform.system", return_value="Linux"), \
+            patch("signal.signal", side_effect=fake_signal):
+
+        mock_obs = MagicMock()
+        mock_obs_cls.return_value = mock_obs
+        mock_h = MagicMock()
+        mock_h_cls.return_value = mock_h
+
+        def trigger_sigterm():
+            handler = registered_handlers.get(signal.SIGTERM)
+            if handler:
+                handler(signal.SIGTERM, None)
+
+        timer = threading.Timer(0.05, trigger_sigterm)
+        timer.start()
+        try:
+            main(["--cmd", "pytest", "--no-interactive"])
+        finally:
+            timer.cancel()
+
+        mock_obs.stop.assert_called_once()
+        mock_obs.join.assert_called_once()
+        mock_h.shutdown.assert_called_once()
+
+
+def test_main_escapes_config_path_and_handles_closed_stdin(tmp_path: Path):
+    import sys
+
+    bracket_dir = tmp_path / "[project]"
+    bracket_dir.mkdir()
+    cfg_file = bracket_dir / ".echorc.json"
+    cfg_file.write_text(json.dumps({"cmd": "pytest"}), encoding="utf-8")
+
+    class ClosedStdin:
+        def isatty(self):
+            raise ValueError("I/O operation on closed file")
+
+    with patch("echo.watcher.Observer") as mock_obs_cls, \
+            patch("echo.watcher.CommandRunnerHandler") as mock_h_cls, \
+            patch("time.sleep", side_effect=KeyboardInterrupt), \
+            patch.object(sys, "stdin", ClosedStdin()):
+
+        mock_obs = MagicMock()
+        mock_obs_cls.return_value = mock_obs
+        mock_h = MagicMock()
+        mock_h_cls.return_value = mock_h
+
+        main(["--config", str(cfg_file)])
+        mock_obs.start.assert_called_once()
+        mock_h.shutdown.assert_called_once()
+
+
+def test_main_initial_not_run_when_observer_start_fails():
+    with patch("echo.watcher.Observer") as mock_obs_cls, \
+            patch("echo.watcher.CommandRunnerHandler") as mock_h_cls, \
+            patch("echo.watcher.console.print"):
+
+        mock_obs = MagicMock()
+        mock_obs.start.side_effect = OSError(28, "Inotify watch limit reached")
+        mock_obs_cls.return_value = mock_obs
+        mock_h = MagicMock()
+        mock_h_cls.return_value = mock_h
+
+        with pytest.raises(SystemExit) as exc:
+            main(["--cmd", "pytest", "--initial", "--no-interactive"])
+        assert exc.value.code == 1
+        mock_h.force_run.assert_not_called()
+
+
+def test_parse_debounce_negative_strings():
+    assert parse_debounce("-10") == 0.25
+    assert parse_debounce("-50ms") == 0.25
+    assert parse_debounce("-1.5s") == 0.25
+
+
+def test_load_config_pyproject_without_tool_echo_and_invalid_cmd(tmp_path: Path):
+    toml_file = tmp_path / "pyproject.toml"
+    toml_file.write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    loaded = load_config(search_dir=str(tmp_path))
+    assert loaded["_loaded_from"] is None
+    assert loaded["cmd"] is None
+
+    json_file = tmp_path / ".echorc.json"
+    json_file.write_text(json.dumps({"cmd": 123}), encoding="utf-8")
+    loaded_json = load_config(search_dir=str(tmp_path))
+    assert loaded_json["cmd"] is None
+
+
+def test_resolve_command_ignores_malformed_rules_and_cli_rule_validation():
+    import argparse
+
+    rules = [
+        {"patterns": 123, "cmd": "bad1"},
+        {"patterns": [None, "*.py"], "cmd": 456},
+        {"patterns": [123, "*.py"], "cmd": "pytest {basename}"},
+    ]
+    handler = CommandRunnerHandler(command="default-cmd", rules=rules)
+    assert handler._resolve_command("src/app.py") == "pytest app.py"
+
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_cli_rule(":pytest")
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_cli_rule("*.py:")

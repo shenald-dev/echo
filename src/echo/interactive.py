@@ -57,8 +57,11 @@ class InteractiveController:
         return True
 
     def stop(self) -> None:
-        """Signal listener loop to terminate."""
+        """Signal listener loop to terminate and wait for terminal cleanup."""
         self.shutdown_event.set()
+        thread = self.listener_thread
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=0.5)
 
     def _listen_loop(self) -> None:
         if self._is_posix:
@@ -104,6 +107,11 @@ class InteractiveController:
                 rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
                 if rlist:
                     ch = sys.stdin.read(1)
+                    if not ch:
+                        break
+                    if ch == "\x1b":
+                        self._consume_posix_escape_sequence(select)
+                        continue
                     self._dispatch_key(ch)
         except Exception:
             pass
@@ -112,6 +120,27 @@ class InteractiveController:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
             except Exception:
                 pass
+
+    def _consume_posix_escape_sequence(self, select_mod) -> None:
+        """Consume trailing bytes of an ANSI escape sequence so arrow/function keys don't trigger hotkeys."""
+        rlist, _, _ = select_mod.select([sys.stdin], [], [], 0.02)
+        if not rlist:
+            return
+        first = sys.stdin.read(1)
+        if not first:
+            return
+        if first == "O":
+            rlist, _, _ = select_mod.select([sys.stdin], [], [], 0.02)
+            if rlist:
+                sys.stdin.read(1)
+        elif first == "[":
+            for _ in range(16):
+                rlist, _, _ = select_mod.select([sys.stdin], [], [], 0.02)
+                if not rlist:
+                    break
+                nxt = sys.stdin.read(1)
+                if not nxt or 0x40 <= ord(nxt) <= 0x7E:
+                    break
 
     def _dispatch_key(self, ch: str) -> None:
         key = ch.lower()

@@ -42,26 +42,26 @@ def parse_debounce(value: Any) -> float:
         if v.endswith("ms"):
             try:
                 ms = float(v[:-2].strip())
-                if not math.isfinite(ms):
+                if not math.isfinite(ms) or ms < 0:
                     return DEFAULT_DEBOUNCE_SEC
-                return max(0.0, ms / 1000.0)
+                return ms / 1000.0
             except ValueError:
                 return DEFAULT_DEBOUNCE_SEC
         if v.endswith("s"):
             try:
                 sec = float(v[:-1].strip())
-                if not math.isfinite(sec):
+                if not math.isfinite(sec) or sec < 0:
                     return DEFAULT_DEBOUNCE_SEC
-                return max(0.0, sec)
+                return sec
             except ValueError:
                 return DEFAULT_DEBOUNCE_SEC
         try:
             num = float(v)
-            if not math.isfinite(num):
+            if not math.isfinite(num) or num < 0:
                 return DEFAULT_DEBOUNCE_SEC
             if num >= 10:
                 return num / 1000.0
-            return max(0.0, num)
+            return num
         except ValueError:
             return DEFAULT_DEBOUNCE_SEC
 
@@ -79,7 +79,7 @@ def _load_json_file(file_path: Path) -> dict[str, Any]:
     return {}
 
 
-def _load_pyproject_toml(file_path: Path) -> dict[str, Any]:
+def _load_pyproject_toml(file_path: Path) -> dict[str, Any] | None:
     try:
         # Use standard library tomllib if on Python 3.11+, else try tomli
         try:
@@ -88,7 +88,7 @@ def _load_pyproject_toml(file_path: Path) -> dict[str, Any]:
             try:
                 import tomli as tomllib  # type: ignore
             except ImportError:
-                return {}
+                return None
 
         with open(file_path, "rb") as f:
             data = tomllib.load(f)
@@ -100,7 +100,7 @@ def _load_pyproject_toml(file_path: Path) -> dict[str, Any]:
                         return echo_config
     except Exception:
         pass
-    return {}
+    return None
 
 
 def find_config_file(explicit_path: str | None = None, search_dir: str = ".") -> Path | None:
@@ -133,11 +133,16 @@ def load_config(explicit_path: str | None = None, search_dir: str = ".") -> dict
     config_file = find_config_file(explicit_path, search_dir)
     raw_data: dict[str, Any] = {}
 
+    loaded_from: str | None = None
     if config_file:
         if config_file.name == "pyproject.toml":
-            raw_data = _load_pyproject_toml(config_file)
+            toml_data = _load_pyproject_toml(config_file)
+            if toml_data is not None:
+                raw_data = toml_data
+                loaded_from = str(config_file)
         else:
             raw_data = _load_json_file(config_file)
+            loaded_from = str(config_file)
 
     normalized: dict[str, Any] = {
         "cmd": raw_data.get("cmd"),
@@ -148,8 +153,11 @@ def load_config(explicit_path: str | None = None, search_dir: str = ".") -> dict
         "bell": bool(raw_data.get("bell", False)),
         "recursive": bool(raw_data.get("recursive", True)),
         "rules": raw_data.get("rules", []),
-        "_loaded_from": str(config_file) if config_file else None,
+        "_loaded_from": loaded_from,
     }
+
+    if normalized["cmd"] is not None and not isinstance(normalized["cmd"], str):
+        normalized["cmd"] = None
 
     # Ensure ignore is a list of strings
     if isinstance(normalized["ignore"], str):
